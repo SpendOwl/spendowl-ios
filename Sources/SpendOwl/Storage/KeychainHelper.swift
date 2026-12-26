@@ -22,6 +22,8 @@ final class KeychainHelper: @unchecked Sendable {
     // MARK: - Properties
 
     private let service = "com.spendowl.sdk"
+    /// Makes the read-then-create in ``getOrCreateAnonymousId()`` atomic.
+    private let anonymousIdLock = NSLock()
 
     // MARK: - Keys
 
@@ -41,8 +43,15 @@ final class KeychainHelper: @unchecked Sendable {
     /// app reinstalls (if Keychain is not cleared). Used when the app developer
     /// doesn't set a custom user ID.
     ///
+    /// Attribution and purchase tracking both call this on first launch, from different
+    /// tasks. Without the lock each could find nothing stored and create its own ID,
+    /// leaving the install and its purchases unlinked.
+    ///
     /// - Returns: A stable UUID string for this device.
     func getOrCreateAnonymousId() -> String {
+        anonymousIdLock.lock()
+        defer { anonymousIdLock.unlock() }
+
         if let existingId = get(Keys.anonymousId) {
             return existingId
         }

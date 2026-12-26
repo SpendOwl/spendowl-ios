@@ -29,6 +29,10 @@ final class AttributionService: @unchecked Sendable {
     private let tokenProvider: @Sendable () throws -> String
     private let sender: @Sendable (AttributionRequest) async throws -> AttributionResult
 
+    private let lock = NSLock()
+    /// The fetch currently running, if any. Guarded by `lock`.
+    private var inFlight: Task<AttributionResult, Error>?
+
     // MARK: - Initialization
 
     init(
@@ -54,16 +58,85 @@ final class AttributionService: @unchecked Sendable {
 
     /// Retrieves attribution data from Apple and sends it to the SpendOwl backend.
     ///
+    /// Concurrent calls share one fetch: `configure()` starts one, and an app calling
+    /// `attribution()` right afterwards joins it instead of posting the install a second
+    /// time. Nothing is retained once the fetch ends, so a call made after a failure
+    /// starts a new one. A caller that joins gets the result of the fetch as it was
+    /// started, with that call's identity.
+    ///
     /// - Parameters:
     ///   - userId: Stable device-scoped linkage identity (the anonymous SpendOwl ID).
     ///   - externalUserId: Optional developer-supplied identifier (reporting metadata only).
-    ///   - forceRefresh: If `true`, sends attribution even if already sent.
+    ///   - forceRefresh: If `true`, sends attribution even if already sent, without joining
+    ///     a fetch that is already running.
     /// - Returns: The attribution result from the backend.
-    /// - Throws: `SpendOwlError` if attribution fails.
+    /// - Throws: `SpendOwlError` if attribution fails, or `CancellationError` if the calling
+    ///   task is cancelled. Cancelling a caller never cancels the shared fetch.
     func fetchAttribution(
         userId: String?,
         externalUserId: String? = nil,
         forceRefresh: Bool = false
+    ) async throws -> AttributionResult {
+        if forceRefresh {
+            return try await performFetch(userId: userId, externalUserId: externalUserId, forceRefresh: true)
+        }
+        return try await Self.value(of: sharedFetch(userId: userId, externalUserId: externalUserId))
+    }
+
+    // MARK: - Private Methods
+
+    /// Returns the running fetch, or starts one.
+    private func sharedFetch(userId: String?, externalUserId: String?) -> Task<AttributionResult, Error> {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let inFlight {
+            Logger.log("Attribution already in progress, joining it", level: .debug)
+            return inFlight
+        }
+
+        // `clearInFlight()` takes the lock held here, so it cannot run before the
+        // assignment below, however quickly the fetch finishes.
+        let task = Task {
+            defer { clearInFlight() }
+            return try await performFetch(userId: userId, externalUserId: externalUserId, forceRefresh: false)
+        }
+        inFlight = task
+        return task
+    }
+
+    private func clearInFlight() {
+        lock.lock()
+        defer { lock.unlock() }
+        inFlight = nil
+    }
+
+    /// Waits for `task`, but stops waiting as soon as the calling task is cancelled.
+    ///
+    /// Awaiting `task.value` directly would ignore the caller's cancellation, leaving an app
+    /// that wraps `attribution()` in its own timeout stuck until the network gives up.
+    private static func value(of task: Task<AttributionResult, Error>) async throws -> AttributionResult {
+        let results = AsyncThrowingStream<AttributionResult, Error> { continuation in
+            Task {
+                do {
+                    try await continuation.yield(task.value)
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+        }
+        for try await result in results {
+            return result
+        }
+        // The stream only ends without a value when the caller was cancelled.
+        throw CancellationError()
+    }
+
+    private func performFetch(
+        userId: String?,
+        externalUserId: String?,
+        forceRefresh: Bool
     ) async throws -> AttributionResult {
         // First, replay any pending attribution from a prior launch. If it
         // succeeds we're done — the install is recorded, regardless of whether
@@ -108,8 +181,6 @@ final class AttributionService: @unchecked Sendable {
             throw error
         }
     }
-
-    // MARK: - Private Methods
 
     /// Builds the request for a fresh send and, as a deliberate side effect, persists it as
     /// pending first — hence the name.
@@ -177,7 +248,7 @@ final class AttributionService: @unchecked Sendable {
                 let nsError = error as NSError
 
                 // Code 3 (PlatformNotSupported) is permanent — retrying won't help.
-                if nsError.domain == "AAAttributionErrorDomain", nsError.code == 3 {
+                if nsError.domain == AAAttributionErrorDomain, nsError.code == 3 {
                     Logger.log("AdServices reports platform not supported", level: .debug)
                     throw SpendOwlError.attributionUnavailable
                 }
@@ -206,12 +277,13 @@ final class AttributionService: @unchecked Sendable {
             throw SpendOwlError.attributionUnavailable
         }
         let nsError = error as NSError
-        if nsError.domain == "AAAttributionErrorDomain" {
+        if nsError.domain == AAAttributionErrorDomain {
             switch nsError.code {
-            case 1: // AAAttributionErrorCodeNetworkError
+            case 1, // AAAttributionErrorCodeNetworkError
+                 2: // AAAttributionErrorCodeInternalError
+                // Both are transient, so callers must be able to tell them apart from the
+                // permanent `.attributionUnavailable`.
                 throw SpendOwlError.networkError(error)
-            case 2: // AAAttributionErrorCodeInternalError
-                throw SpendOwlError.attributionUnavailable
             case 3: // AAAttributionErrorCodePlatformNotSupported (also handled inline)
                 throw SpendOwlError.attributionUnavailable
             default:

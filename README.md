@@ -38,6 +38,8 @@ SpendOwl.configure(apiKey: "your-api-key")
 // 2. Set your user ID (optional) — attaches your own identifier for reporting
 //    and lookups. Safe to call any time (e.g. after login); it does NOT affect
 //    how attribution and purchases are linked, so it works even when set late.
+//    Already know the user at launch? Call it before configure() so the
+//    attribution record, which is sent once per install, carries it too.
 SpendOwl.setUserId("user-123")
 
 // 3. That's it! Purchases are tracked automatically.
