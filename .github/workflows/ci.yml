@@ -14,12 +14,13 @@ concurrency:
 jobs:
   build-and-test:
     name: Build & Test
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
+      # Not pinned, for the reason given in the iOS job below.
+      - name: Show Xcode version
+        run: xcodebuild -version
 
       - name: Build
         run: swift build
@@ -29,15 +30,15 @@ jobs:
 
   build-ios:
     name: Build (iOS)
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
-      # Deliberately NOT pinned to a specific Xcode, unlike the jobs above. Pinning to
-      # Xcode 16.2 made this job fail intermittently — some runner images carry that
-      # Xcode without its iOS platform, and xcodebuild then reports "iOS 18.2 is not
-      # installed" with no destination available. The runner's default Xcode always has
-      # its own platform installed. Building a Swift package also requires a
+      # Deliberately NOT pinned to a specific Xcode. Pinning made this job fail
+      # intermittently — a runner image can carry an Xcode without its iOS platform, and
+      # xcodebuild then reports that the platform "is not installed" with no destination
+      # available. The runner's default Xcode always has its own platform installed.
+      # Pins also break when an image drops that Xcode. Building a Swift package requires a
       # `-destination`, so `-sdk iphonesimulator` alone is not an option here.
       - name: Show Xcode version
         run: xcodebuild -version
@@ -69,7 +70,7 @@ jobs:
 
   lint:
     name: Lint & Format
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
