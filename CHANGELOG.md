@@ -5,7 +5,11 @@ All notable changes to the SpendOwl iOS SDK are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.0] - 2026-12-26
+
+`attribution()` is safe to call right after `configure()`, and its errors now tell temporary
+failures from permanent ones. The public API is unchanged; this is a minor release because
+apps that branch on `SpendOwlError` can see different cases than before.
 
 ### Fixed
 
@@ -13,12 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fetch was still running began a second, independent one, so a fresh install could be
   reported twice. It now joins the running fetch and returns the same result, so apps that
   delayed their `attribution()` call to avoid the overlap can remove the delay.
+  ([#18](https://github.com/SpendOwl/spendowl-ios/pull/18))
 - The anonymous ID is created exactly once. Attribution and purchase tracking could each
   create their own on first launch, leaving purchases unlinked from the install.
+  ([#18](https://github.com/SpendOwl/spendowl-ios/pull/18))
 - A user ID set before `configure()` now reaches purchase events. It was attached to
   attribution only, and purchases went out without it until `setUserId` was called again.
+  ([#18](https://github.com/SpendOwl/spendowl-ios/pull/18))
 - AdServices errors are now recognised. The SDK compared against the wrong error domain, so
   every token failure was reported as `.attributionUnavailable`.
+  ([#18](https://github.com/SpendOwl/spendowl-ios/pull/18))
 
 ### Changed
 
@@ -26,9 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error) are reported as `.networkError`, and errors Apple does not document as `.unknown`
   with the original error attached. `.attributionUnavailable` now means that retrying
   will not help, and an unsupported platform fails immediately instead of after five
-  attempts.
+  attempts. ([#18](https://github.com/SpendOwl/spendowl-ios/pull/18))
 - Documented that `setUserId` should be called before `configure()` when the user is already
   known at launch, so that the attribution record carries the identifier as well.
+  ([#18](https://github.com/SpendOwl/spendowl-ios/pull/18))
 
 ## [1.4.2] - 2026-08-13
 
@@ -192,6 +201,7 @@ Reliability fixes for the purchase reporting path. No public API changes.
 
 Initial release: Apple Ads attribution and StoreKit 2 purchase tracking.
 
+[1.5.0]: https://github.com/SpendOwl/spendowl-ios/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/SpendOwl/spendowl-ios/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/SpendOwl/spendowl-ios/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/SpendOwl/spendowl-ios/compare/v1.3.1...v1.4.0
