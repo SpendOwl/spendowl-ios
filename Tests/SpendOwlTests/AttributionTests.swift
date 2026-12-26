@@ -375,6 +375,24 @@ final class AttributionTests: XCTestCase {
         XCTAssertEqual(attempts.value, 5)
     }
 
+    /// Errors Apple doesn't document must not be reported as permanent or as access denied.
+    func testUnrecognisedTokenErrorsAreReportedAsUnknown() async {
+        for original in [
+            NSError(domain: AAAttributionErrorDomain, code: 99),
+            NSError(domain: NSCocoaErrorDomain, code: 4097),
+        ] {
+            let service = makeServiceFor(tokenProvider: { throw original })
+            do {
+                _ = try await service.fetchAttribution(userId: "u1")
+                XCTFail("Should have thrown")
+            } catch let SpendOwlError.unknown(underlying) {
+                XCTAssertEqual(underlying as NSError, original)
+            } catch {
+                XCTFail("Wrong error for \(original): \(error)")
+            }
+        }
+    }
+
     // MARK: - AttributionService Shared Fetch
 
     /// The first-launch race: `configure()` starts a fetch and the app asks for attribution

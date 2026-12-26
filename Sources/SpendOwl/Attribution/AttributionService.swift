@@ -287,10 +287,12 @@ final class AttributionService: @unchecked Sendable {
             case 3: // AAAttributionErrorCodePlatformNotSupported (also handled inline)
                 throw SpendOwlError.attributionUnavailable
             default:
-                throw SpendOwlError.attributionDenied
+                break
             }
         }
-        throw SpendOwlError.attributionUnavailable
+        // Not an error Apple documents. It was retried as possibly temporary, so don't
+        // report it as permanent or as the user's choice; pass on what actually happened.
+        throw SpendOwlError.unknown(error)
     }
 
     /// Replays a previously persisted attribution payload, if one exists.

@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - As a result of the last fix, temporary AdServices failures (no connection, internal
-  error) are reported as `.networkError`. `.attributionUnavailable` now means that retrying
+  error) are reported as `.networkError`, and errors Apple does not document as `.unknown`
+  with the original error attached. `.attributionUnavailable` now means that retrying
   will not help, and an unsupported platform fails immediately instead of after five
   attempts.
 - Documented that `setUserId` should be called before `configure()` when the user is already
