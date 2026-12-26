@@ -14,6 +14,28 @@ concurrency:
 jobs:
   build-and-test:
     name: Build & Test
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      # Not pinned, for the reason given in the iOS job below.
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build
+        run: swift build
+
+      - name: Run tests
+        run: swift test
+
+  # The other macOS jobs use a recent Xcode, which accepts syntax and SDK symbols that
+  # older ones reject. Apps on an older Xcode compile this package from source, so check
+  # that it still builds there. macos-26 has no Xcode 16, and macos-15 runners can be
+  # unavailable for long stretches, so this does not run on pull requests: check it on
+  # main before tagging a release.
+  build-older-xcode:
+    name: Build (Xcode 16.2)
+    if: github.event_name == 'push'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -24,20 +46,17 @@ jobs:
       - name: Build
         run: swift build
 
-      - name: Run tests
-        run: swift test
-
   build-ios:
     name: Build (iOS)
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
-      # Deliberately NOT pinned to a specific Xcode, unlike the jobs above. Pinning to
-      # Xcode 16.2 made this job fail intermittently — some runner images carry that
-      # Xcode without its iOS platform, and xcodebuild then reports "iOS 18.2 is not
-      # installed" with no destination available. The runner's default Xcode always has
-      # its own platform installed. Building a Swift package also requires a
+      # Deliberately NOT pinned to a specific Xcode. Pinning made this job fail
+      # intermittently — a runner image can carry an Xcode without its iOS platform, and
+      # xcodebuild then reports that the platform "is not installed" with no destination
+      # available. The runner's default Xcode always has its own platform installed.
+      # Pins also break when an image drops that Xcode. Building a Swift package requires a
       # `-destination`, so `-sdk iphonesimulator` alone is not an option here.
       - name: Show Xcode version
         run: xcodebuild -version
@@ -69,7 +88,7 @@ jobs:
 
   lint:
     name: Lint & Format
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
