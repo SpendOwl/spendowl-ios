@@ -278,6 +278,27 @@ final class SpendOwlTests: XCTestCase {
         keychain.delete("anonymous_id")
     }
 
+    /// Attribution and purchase tracking ask for the ID at the same moment on first launch.
+    func testAnonymousIdIsCreatedOnceUnderConcurrency() {
+        let keychain = KeychainHelper.shared
+        defer { keychain.delete("anonymous_id") }
+
+        for _ in 0 ..< 20 {
+            keychain.delete("anonymous_id")
+
+            let lock = NSLock()
+            var ids = Set<String>()
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                let id = keychain.getOrCreateAnonymousId()
+                lock.lock()
+                ids.insert(id)
+                lock.unlock()
+            }
+
+            XCTAssertEqual(ids.count, 1)
+        }
+    }
+
     // MARK: - APIClient Helpers
 
     func testSanitizedKeyLong() {

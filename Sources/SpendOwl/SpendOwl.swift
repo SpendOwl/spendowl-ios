@@ -195,7 +195,7 @@ public final class SpendOwl: @unchecked Sendable {
         let client = APIClient(configuration: configuration)
         shared.apiClient = client
         shared.attributionService = AttributionService(apiClient: client)
-        shared.purchaseTracker = PurchaseTracker(apiClient: client)
+        shared.purchaseTracker = PurchaseTracker(apiClient: client, externalUserId: shared.externalUserId)
 
         Logger.log(
             "SpendOwl SDK v\(Self.sdkVersion) configured (key: \(APIClient.sanitizedKey(configuration.apiKey)))",
@@ -234,6 +234,11 @@ public final class SpendOwl: @unchecked Sendable {
     ///   that always uses a stable, device-scoped anonymous SpendOwl ID, so
     ///   linkage works correctly even when you set this late (e.g. after login)
     ///   or not at all. It is attached as additional reporting metadata only.
+    ///
+    ///   Attribution is sent once per install, as soon as you call `configure()`. If you
+    ///   already know the user at launch, call this before `configure()` so the attribution
+    ///   record carries the identifier too. Set later, it is attached to purchase events
+    ///   from then on, but may be missing from the attribution record.
     public static func setUserId(_ userId: String) {
         shared.lock.lock()
         shared.externalUserId = userId
@@ -265,7 +270,8 @@ public final class SpendOwl: @unchecked Sendable {
     /// Fetches attribution data using a completion handler.
     ///
     /// Attribution is automatically fetched when you call `configure()`. Use this
-    /// method to manually fetch attribution or to receive the cached result.
+    /// method to receive its result. It is safe to call immediately after `configure()`:
+    /// a fetch that is still running is joined, not repeated.
     ///
     /// ```swift
     /// SpendOwl.attribution { result in
@@ -290,7 +296,9 @@ public final class SpendOwl: @unchecked Sendable {
     /// Fetches attribution data asynchronously.
     ///
     /// Attribution is automatically fetched when you call `configure()`. Use this
-    /// method to access the cached result or force a refresh.
+    /// method to access its result. It is safe to call immediately after `configure()`:
+    /// a fetch that is still running is joined, not repeated. Once attribution has
+    /// succeeded, the cached result is returned.
     ///
     /// ```swift
     /// Task {
@@ -311,7 +319,8 @@ public final class SpendOwl: @unchecked Sendable {
     /// ```
     ///
     /// - Returns: The attribution result containing campaign, ad group, and keyword data.
-    /// - Throws: ``SpendOwlError`` if attribution fails.
+    /// - Throws: ``SpendOwlError`` if attribution fails, or `CancellationError` if the
+    ///   calling task is cancelled while waiting.
     public static func attribution() async throws -> AttributionResult {
         try await shared.attributionInternal()
     }
@@ -332,6 +341,7 @@ public final class SpendOwl: @unchecked Sendable {
     }
 
     private func attributionInternal() async throws -> AttributionResult {
+        let (attributionService, externalUserId) = attributionContext()
         guard let service = attributionService else {
             throw SpendOwlError.notConfigured
         }
@@ -345,6 +355,12 @@ public final class SpendOwl: @unchecked Sendable {
             userId: linkageUserId,
             externalUserId: externalUserId
         )
+    }
+
+    private func attributionContext() -> (service: AttributionService?, externalUserId: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (attributionService, externalUserId)
     }
 }
 

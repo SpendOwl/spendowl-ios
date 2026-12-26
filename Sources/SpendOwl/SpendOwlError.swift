@@ -48,7 +48,9 @@ public enum SpendOwlError: LocalizedError, Sendable {
     /// A network error occurred.
     ///
     /// The SDK automatically retries failed requests with exponential backoff.
-    /// This error is returned after all retry attempts have failed.
+    /// This error is returned after all retry attempts have failed. It also covers
+    /// AdServices failing to provide a token for a temporary reason, so trying again
+    /// later can succeed.
     case networkError(Error)
 
     /// The server returned an error response.
@@ -61,7 +63,7 @@ public enum SpendOwlError: LocalizedError, Sendable {
     /// Attribution is not available on this device.
     ///
     /// This can occur on iOS versions below 14.3 or when AdServices
-    /// framework is not available.
+    /// framework is not available. Retrying does not help.
     case attributionUnavailable
 
     /// Attribution access was denied.

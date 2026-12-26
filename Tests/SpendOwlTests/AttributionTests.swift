@@ -6,6 +6,7 @@
 //  Licensed under the MIT License.
 //
 
+import AdServices
 @testable import SpendOwl
 import XCTest
 
@@ -300,7 +301,7 @@ final class AttributionTests: XCTestCase {
             tokenProvider: {
                 let n = attempts.increment()
                 if n == 1 {
-                    throw NSError(domain: "AAAttributionErrorDomain", code: 1)
+                    throw NSError(domain: AAAttributionErrorDomain, code: 1)
                 }
                 return "ok-token"
             },
@@ -320,7 +321,7 @@ final class AttributionTests: XCTestCase {
         let attempts = AtomicCounter()
         let service = makeServiceFor(tokenProvider: {
             _ = attempts.increment()
-            throw NSError(domain: "AAAttributionErrorDomain", code: 1)
+            throw NSError(domain: AAAttributionErrorDomain, code: 1)
         })
 
         do {
@@ -339,7 +340,7 @@ final class AttributionTests: XCTestCase {
         let attempts = AtomicCounter()
         let service = makeServiceFor(tokenProvider: {
             _ = attempts.increment()
-            throw NSError(domain: "AAAttributionErrorDomain", code: 3)
+            throw NSError(domain: AAAttributionErrorDomain, code: 3)
         })
 
         do {
@@ -353,6 +354,132 @@ final class AttributionTests: XCTestCase {
 
         // Code 3 is permanent — must not retry.
         XCTAssertEqual(attempts.value, 1)
+    }
+
+    /// Internal error is transient, so it must not look like the permanent
+    /// `.attributionUnavailable`.
+    func testTokenInternalErrorIsRetriedAndReportedAsTransient() async {
+        let attempts = AtomicCounter()
+        let service = makeServiceFor(tokenProvider: {
+            _ = attempts.increment()
+            throw NSError(domain: AAAttributionErrorDomain, code: 2)
+        })
+
+        do {
+            _ = try await service.fetchAttribution(userId: "u1")
+            XCTFail("Should have thrown")
+        } catch {
+            XCTAssertEqual(error as? SpendOwlError, .networkError(URLError(.unknown)))
+        }
+
+        XCTAssertEqual(attempts.value, 5)
+    }
+
+    /// Errors Apple doesn't document must not be reported as permanent or as access denied.
+    func testUnrecognisedTokenErrorsAreReportedAsUnknown() async {
+        for original in [
+            NSError(domain: AAAttributionErrorDomain, code: 99),
+            NSError(domain: NSCocoaErrorDomain, code: 4097),
+        ] {
+            let service = makeServiceFor(tokenProvider: { throw original })
+            do {
+                _ = try await service.fetchAttribution(userId: "u1")
+                XCTFail("Should have thrown")
+            } catch let SpendOwlError.unknown(underlying) {
+                XCTAssertEqual(underlying as NSError, original)
+            } catch {
+                XCTFail("Wrong error for \(original): \(error)")
+            }
+        }
+    }
+
+    // MARK: - AttributionService Shared Fetch
+
+    /// The first-launch race: `configure()` starts a fetch and the app asks for attribution
+    /// while it is running. The install must be posted once, and both must get the result.
+    func testConcurrentFetchesSendOnce() async throws {
+        let sends = AtomicCounter()
+        let gate = Gate()
+        let service = makeServiceFor(
+            tokenProvider: { "tok" },
+            sender: { _ in
+                sends.increment()
+                await gate.wait()
+                return self.makeStubResult(id: "shared", status: .attributed)
+            }
+        )
+
+        let callers = (0 ..< 10).map { index in
+            Task { try await service.fetchAttribution(userId: "u\(index)") }
+        }
+        try await waitUntil { sends.value > 0 }
+        // Give every other caller time to arrive while the first send is held open.
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await gate.open()
+
+        for caller in callers {
+            let result = try await caller.value
+            XCTAssertEqual(result.id, "shared")
+        }
+        XCTAssertEqual(sends.value, 1)
+    }
+
+    /// A failed fetch must not be handed to later callers for the rest of the launch.
+    func testFetchAfterFailureStartsANewOne() async throws {
+        let sends = AtomicCounter()
+        let service = makeServiceFor(
+            tokenProvider: { "tok" },
+            sender: { _ in
+                if sends.increment() == 1 { throw URLError(.notConnectedToInternet) }
+                return self.makeStubResult(id: "second", status: .organic)
+            }
+        )
+
+        do {
+            _ = try await service.fetchAttribution(userId: "u1")
+            XCTFail("Should have thrown")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet)
+        }
+
+        let result = try await service.fetchAttribution(userId: "u1")
+        XCTAssertEqual(result.id, "second")
+        XCTAssertEqual(sends.value, 2)
+    }
+
+    /// An app giving up on `attribution()` stops waiting at once, without taking down the
+    /// fetch that `configure()` depends on to record the install.
+    func testCancellingOneCallerLeavesTheSharedFetchRunning() async throws {
+        let sends = AtomicCounter()
+        let gate = Gate()
+        let service = makeServiceFor(
+            tokenProvider: { "tok" },
+            sender: { _ in
+                sends.increment()
+                await gate.wait()
+                try Task.checkCancellation()
+                return self.makeStubResult(id: "survived", status: .attributed)
+            }
+        )
+
+        // The cancelled caller is the one that started the fetch — the harder case.
+        let impatient = Task { try await service.fetchAttribution(userId: "u1") }
+        try await waitUntil { sends.value == 1 }
+        let patient = Task { try await service.fetchAttribution(userId: "u1") }
+
+        impatient.cancel()
+        do {
+            // Returns while the gate is still closed, or this test hangs.
+            _ = try await impatient.value
+            XCTFail("Should have thrown")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "Unexpected error: \(error)")
+        }
+
+        await gate.open()
+        let result = try await patient.value
+        XCTAssertEqual(result.id, "survived")
+        XCTAssertEqual(sends.value, 1)
     }
 
     // MARK: - AttributionService Queue Replay
@@ -414,6 +541,14 @@ final class AttributionTests: XCTestCase {
     }
 
     // MARK: - Test Helpers
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0 ..< 500 {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("Condition not met within 5 seconds")
+    }
 
     private func makePending(token: String) -> PendingAttribution {
         PendingAttribution(
@@ -508,5 +643,23 @@ private final class AtomicCounter: @unchecked Sendable {
         defer { lock.unlock() }
         _value += 1
         return _value
+    }
+}
+
+/// Holds async callers until it is opened.
+@available(iOS 15.0, macOS 12.0, *)
+private actor Gate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters = []
     }
 }

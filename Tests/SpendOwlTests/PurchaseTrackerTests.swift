@@ -31,6 +31,17 @@ final class PurchaseTrackerTests: XCTestCase {
 
     // MARK: - Dedup
 
+    /// An app that knows its user at launch calls `setUserId` before `configure()`, when no
+    /// tracker exists yet. The ID has to be carried into the tracker or purchases lose it.
+    func testExternalUserIdSetBeforeConfigureIsKept() {
+        let client = APIClient(configuration: SpendOwlConfiguration(apiKey: "test"))
+        let tracker = PurchaseTracker(apiClient: client, externalUserId: "dev-1")
+        XCTAssertEqual(tracker.resolveExternalUserId(), "dev-1")
+
+        tracker.setExternalUserId(nil)
+        XCTAssertNil(tracker.resolveExternalUserId())
+    }
+
     func testEnqueueDedupWithinSession() {
         let tracker = makeTracker()
         XCTAssertTrue(tracker.enqueueForTesting(transactionId: "tx-1"))

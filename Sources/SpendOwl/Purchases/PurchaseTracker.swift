@@ -49,8 +49,10 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
 
     // MARK: - Initialization
 
-    init(apiClient: APIClient) {
+    /// - Parameter externalUserId: An identifier the app set before `configure()`, if any.
+    init(apiClient: APIClient, externalUserId: String? = nil) {
         self.apiClient = apiClient
+        _externalUserId = externalUserId
         let queue = EventQueue()
         eventQueue = queue
         // Seed the in-memory pending set from events a prior launch persisted but never sent,
@@ -454,7 +456,7 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     }
 
     /// Optional developer-supplied identifier (reporting metadata only), or `nil`.
-    private func resolveExternalUserId() -> String? {
+    func resolveExternalUserId() -> String? {
         lock.lock()
         defer { lock.unlock() }
         return _externalUserId
