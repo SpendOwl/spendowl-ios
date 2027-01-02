@@ -12,10 +12,10 @@ import Foundation
 /// StoreKit's transaction history.
 ///
 /// StoreKit drops a consumable from `Transaction.all` as soon as the app calls
-/// `finish()` on it, so the SDK's startup scan cannot recover consumables it missed
+/// `finish()` on it, so the SDK's history scan cannot recover consumables it missed
 /// live — and `Transaction.updates` never carries the result of a direct
 /// `Product.purchase()` call. Subscriptions and non-consumables are unaffected: they
-/// stay in history and any later launch re-emits them.
+/// stay in history and any later scan re-emits them.
 ///
 /// From iOS 18 the host app can opt back in by adding this to its **own** `Info.plist`:
 ///
@@ -60,7 +60,7 @@ enum ConsumableHistory {
         Logger.log(
             """
             \(infoPlistKey) is not set in your Info.plist. Consumable purchases the SDK \
-            misses at the moment of purchase cannot be recovered by the startup scan, \
+            misses at the moment of purchase cannot be recovered by the history scan, \
             because StoreKit drops finished consumables from Transaction.all. Set it to \
             true to close that gap on iOS 18 and later. Subscriptions and non-consumables \
             are unaffected.
