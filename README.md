@@ -62,11 +62,11 @@ Add this to your app's `Info.plist`:
 ```
 
 **Why.** StoreKit removes a consumable from `Transaction.all` the moment your app calls
-`finish()` on it. SpendOwl re-scans that history on every launch to catch purchases it
-missed live, so without this key a missed consumable is missed permanently — while
-subscriptions and non-consumables are always recovered. Setting it to `true` keeps
-finished consumables in history on iOS 18 and later, and SpendOwl picks them up with no
-further work from you.
+`finish()` on it. SpendOwl re-scans that history on every launch, and whenever your app
+becomes active or enters the background, to catch purchases it missed live. Without this
+key a missed consumable is missed permanently — while subscriptions and non-consumables
+are always recovered. Setting it to `true` keeps finished consumables in history on
+iOS 18 and later, and SpendOwl picks them up with no further work from you.
 
 There is no code to call — this is a one-time project setting. SpendOwl cannot add the
 key for you: Swift packages cannot contribute entries to your app's `Info.plist`, and

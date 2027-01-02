@@ -23,10 +23,9 @@ actor APIClient {
 
     // MARK: - Initialization
 
-    init(configuration: SpendOwlConfiguration) {
+    init(configuration: SpendOwlConfiguration, sessionConfiguration sessionConfig: URLSessionConfiguration = .default) {
         self.configuration = configuration
 
-        let sessionConfig = URLSessionConfiguration.default
         sessionConfig.timeoutIntervalForRequest = configuration.timeoutInterval
         sessionConfig.timeoutIntervalForResource = configuration.timeoutInterval * 2
         session = URLSession(configuration: sessionConfig)

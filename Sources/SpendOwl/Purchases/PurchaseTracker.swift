@@ -15,12 +15,14 @@ import StoreKit
 /// 1. `SKPaymentTransactionObserver` — StoreKit 1 transactions
 /// 2. `Transaction.updates` — renewals, cross-device, Ask to Buy, offer codes. Apple does
 ///    *not* deliver the result of a direct `Product.purchase()` call here.
-/// 3. `Transaction.all` — startup safety net that re-emits history a launch may have missed
+/// 3. `Transaction.all` — safety net that re-reads history at startup and again whenever the
+///    app becomes active or enters the background. Since neither listener reports a direct
+///    `Product.purchase()`, this is what catches one in the session it was made in.
 ///
 /// Coverage is not uniform across product types, and the gap is structural rather than a
 /// bug here: `Transaction.all` omits consumables the app has already finished, so once a
 /// consumable is finished the safety net can no longer see it. Subscriptions and
-/// non-consumables stay in history and are recovered on any later launch. From iOS 18 the
+/// non-consumables stay in history and are recovered by any later scan. From iOS 18 the
 /// host app can opt back in with `SKIncludeConsumableInAppPurchaseHistory` — see
 /// ``ConsumableHistory``, which reports whether this app has.
 ///
@@ -37,7 +39,8 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     private let defaults = Defaults.shared
     let eventQueue: EventQueue
     private let lock = NSLock()
-    private var scanTask: Task<Void, Never>?
+    private let historyScan = CoalescingTask()
+    private let lifecycle: AppLifecycleObserver
     private var updateTask: Task<Void, Never>?
     private var _externalUserId: String?
     private var _isSending = false
@@ -46,12 +49,24 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     /// evicted from the bounded `EventQueue` before sending is re-enqueued on a future
     /// launch instead of being permanently dropped. Guarded by `lock`.
     private var _pendingTransactionIds: Set<String> = []
+    /// Transaction IDs known to be sent, remembered for the life of the process. The persisted
+    /// list is capped, so a history longer than the cap has IDs missing from it; without this
+    /// every rescan would send those again. It also spares rescans the `UserDefaults` read.
+    /// Guarded by `lock`.
+    private var _knownSentTransactionIds: Set<String> = []
 
     // MARK: - Initialization
 
-    /// - Parameter externalUserId: An identifier the app set before `configure()`, if any.
-    init(apiClient: APIClient, externalUserId: String? = nil) {
+    /// - Parameters:
+    ///   - externalUserId: An identifier the app set before `configure()`, if any.
+    ///   - lifecycle: Source of the app lifecycle events that trigger a history rescan.
+    init(
+        apiClient: APIClient,
+        externalUserId: String? = nil,
+        lifecycle: AppLifecycleObserver = AppLifecycleObserver()
+    ) {
         self.apiClient = apiClient
+        self.lifecycle = lifecycle
         _externalUserId = externalUserId
         let queue = EventQueue()
         eventQueue = queue
@@ -79,9 +94,10 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     /// 1. Registers `SKPaymentTransactionObserver` (sync — immediately active)
     /// 2. Flushes pending events and scans `Transaction.all` (async)
     /// 3. Starts `Transaction.updates` listener (async, long-running)
+    /// 4. Repeats step 2 whenever the app becomes active or enters the background
     func startObserving() {
         lock.lock()
-        guard scanTask == nil else {
+        guard updateTask == nil else {
             lock.unlock()
             return
         }
@@ -89,14 +105,6 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
         // Surface the consumable-history gap while the developer is integrating, since
         // the SDK cannot close it from here.
         ConsumableHistory.warnIfMissing()
-
-        // Flush pending events first, then scan entitlements — sequential
-        // to avoid concurrent EventQueue access.
-        scanTask = Task { [weak self] in
-            guard let self else { return }
-            await sendEnqueuedEvents()
-            await scanAllTransactions()
-        }
 
         // StoreKit 2 listener — catches renewals, cross-device, Ask to Buy, offer codes
         updateTask = Task { [weak self] in
@@ -113,6 +121,11 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
         // transactions, which calls markTransactionIfNew → lock.lock() → deadlock.
         SKPaymentQueue.default().add(self)
 
+        requestHistoryScan()
+        lifecycle.start { [weak self] in
+            self?.requestHistoryScan(holding: .beginImmediately(name: Self.historyScanTaskName))
+        }
+
         Logger.log("Purchase tracking started (automatic)", level: .debug)
     }
 
@@ -127,11 +140,12 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     /// them. IDs still in the queue stay deduped, so the restart cannot queue a second
     /// copy. The `peek()` happens before `lock` is taken so the two locks never nest.
     func stopObserving() {
+        lifecycle.stop()
+        historyScan.cancel()
+
         let stillQueued = Set(eventQueue.peek().map(\.transactionId))
 
         lock.lock()
-        scanTask?.cancel()
-        scanTask = nil
         updateTask?.cancel()
         updateTask = nil
         _pendingTransactionIds = stillQueued
@@ -140,6 +154,28 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
         SKPaymentQueue.default().remove(self)
 
         Logger.log("Stopped purchase tracking", level: .debug)
+    }
+
+    private static let historyScanTaskName = "SpendOwl.HistoryScan"
+
+    /// Flushes unsent events and scans the transaction history, one pass at a time.
+    ///
+    /// Every request holds its own background-task assertion until the run serving it ends,
+    /// including an extra pass. Were it held per pass instead, the app could be suspended
+    /// between two of them, losing the one requested on entering the background.
+    ///
+    /// - Parameter held: An assertion the caller already began, or `nil` to begin one here.
+    private func requestHistoryScan(holding held: BackgroundTaskAssertion? = nil) {
+        let run = historyScan.request { [weak self] in await self?.flushAndScanHistory() }
+        Task {
+            let bgTask: BackgroundTaskAssertion = if let held {
+                held
+            } else {
+                await BackgroundTaskAssertion.begin(name: Self.historyScanTaskName)
+            }
+            await run.value
+            await bgTask.end()
+        }
     }
 
     // MARK: - SKPaymentTransactionObserver
@@ -234,7 +270,7 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     }
 
     /// Enqueues a StoreKit 2 transaction without sending. Returns `true` if new.
-    private func enqueueTransaction(_ transaction: Transaction) -> Bool {
+    func enqueueTransaction(_ transaction: Transaction) -> Bool {
         let transactionId = String(transaction.id)
         guard markTransactionIfNew(transactionId) else { return false }
 
@@ -254,54 +290,6 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
         eventQueue.enqueue([event])
         Logger.log("Recorded transaction: \(transactionId)", level: .info)
         return true
-    }
-
-    // MARK: - Transaction History Scan
-
-    /// Number of new transactions to accumulate before flushing mid-scan. Keeps the
-    /// persistent `EventQueue` (capped at 100) from overflowing on large histories.
-    private static let scanFlushBatchSize = 50
-
-    /// Scans `Transaction.all` as a safety net for missed purchases.
-    ///
-    /// `Transaction.all` returns more than `currentEntitlements` — it includes expired
-    /// subscriptions and non-consumables the customer no longer owns — but it is **not**
-    /// a complete history. A consumable disappears from it as soon as the app calls
-    /// `finish()` on it, which apps typically do the moment they grant the content. So
-    /// this scan recovers subscriptions and non-consumables reliably and finished
-    /// consumables not at all. On iOS 18+ the host app can opt back in by setting
-    /// `SKIncludeConsumableInAppPurchaseHistory`; ``ConsumableHistory`` logs a warning
-    /// during development when it hasn't.
-    ///
-    /// Refunded/revoked entries are included but harmless: the SDK only sends the
-    /// attribution↔transaction link, never price or revocation state (those arrive via
-    /// App Store Server Notifications on the backend).
-    ///
-    /// New events are batched and flushed every ``scanFlushBatchSize`` transactions so
-    /// the bounded `EventQueue` never overflows on long-lived customers; a final flush
-    /// drains the remainder. Dedup via `sentTransactionIds` makes re-emitting history on
-    /// each launch cheap and the backend is idempotent.
-    private func scanAllTransactions() async {
-        Logger.log("Scanning transaction history", level: .debug)
-        var count = 0
-        for await result in Transaction.all {
-            switch result {
-            case let .verified(transaction):
-                if enqueueTransaction(transaction) {
-                    count += 1
-                    // Flush periodically so a large backlog never overflows the queue.
-                    if count.isMultiple(of: Self.scanFlushBatchSize) {
-                        await sendEnqueuedEvents()
-                    }
-                }
-            case let .unverified(_, error):
-                Logger.log("Unverified transaction: \(error)", level: .error)
-            }
-        }
-        if count > 0 {
-            Logger.log("Scanned \(count) new transaction(s), sending batch", level: .debug)
-            await sendEnqueuedEvents()
-        }
     }
 
     // MARK: - Network
@@ -365,7 +353,7 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
                 Logger.log("Sent \(response.processed) purchase event(s)", level: .debug)
                 // Loop back to check for newly enqueued events
             } catch {
-                Logger.log("Failed to send purchase events, will retry next session: \(error)", level: .error)
+                Logger.log("Failed to send purchase events, will retry on the next scan: \(error)", level: .error)
                 return
             }
         }
@@ -400,10 +388,15 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     func markTransactionIfNew(_ transactionId: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if defaults.sentTransactionIds.contains(transactionId)
-            || _pendingTransactionIds.contains(transactionId)
-        {
-            Logger.log("Transaction already handled: \(transactionId)", level: .debug)
+        // Checked first and not logged: on a rescan this is nearly every transaction.
+        if _knownSentTransactionIds.contains(transactionId) { return false }
+        if defaults.sentTransactionIds.contains(transactionId) {
+            _knownSentTransactionIds.insert(transactionId)
+            Logger.log("Transaction already sent: \(transactionId)", level: .debug)
+            return false
+        }
+        if _pendingTransactionIds.contains(transactionId) {
+            Logger.log("Transaction already queued: \(transactionId)", level: .debug)
             return false
         }
         _pendingTransactionIds.insert(transactionId)
@@ -421,8 +414,8 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     /// `Set.first(where:)` returned — hash order, not age — which could discard an ID
     /// sent minutes ago while keeping one from years back.
     ///
-    /// Eviction is not free: an ID that leaves this list is no longer deduped, so if the
-    /// transaction is still visible to the startup scan it gets re-enqueued and re-sent.
+    /// Eviction is not free: an ID that leaves this list is no longer deduped on the next
+    /// launch, so if the history scan still sees the transaction it is re-enqueued and re-sent.
     /// The backend is idempotent so no duplicate revenue is recorded, but `/v1/events`
     /// re-resolves attribution for that transaction at replay time. Evicting oldest-first
     /// keeps that replay confined to the transactions least likely to still be in
@@ -441,6 +434,7 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
                 sentIds.append(id)
             }
             _pendingTransactionIds.remove(id)
+            _knownSentTransactionIds.insert(id)
         }
 
         if sentIds.count > Self.maxSentTransactionIds {
