@@ -40,10 +40,10 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     let eventQueue: EventQueue
     private let lock = NSLock()
     private let historyScan = CoalescingTask()
+    private let sending = CoalescingTask()
     private let lifecycle: AppLifecycleObserver
     private var updateTask: Task<Void, Never>?
     private var _externalUserId: String?
-    private var _isSending = false
     /// Transaction IDs enqueued this session but not yet confirmed sent. Combined with the
     /// persisted `sentTransactionIds` (confirmed-sent only) for dedup, so a transaction
     /// evicted from the bounded `EventQueue` before sending is re-enqueued on a future
@@ -294,21 +294,24 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
 
     // MARK: - Network
 
-    /// Sends all events currently in the persistent queue.
+    /// Sends all events currently in the persistent queue, and returns once that is done.
     ///
-    /// Serialized via `_isSending` flag — concurrent callers return immediately.
-    /// Lock interactions live in sync helpers so they're never reached from an
-    /// async context (Swift 6 strict-concurrency).
+    /// Sends never overlap. If one is already in flight this waits for it and then makes
+    /// another pass: the one in flight may fail, and a caller that returned early would leave
+    /// its events queued with nothing left to retry them.
+    func sendEnqueuedEvents() async {
+        await sending.request { [weak self] in await self?.sendPass() }.value
+    }
+
+    /// One attempt to drain the queue.
     ///
     /// The background-task assertion buys the request time when the user backgrounds
     /// the app right after paying; losing that race costs delay, not data, but the
-    /// transaction looks unattributed until the next launch. It is taken after the send
-    /// slot is claimed so race losers don't begin one for a no-op, and the drain loop is
-    /// extracted so no early return can sit between `begin` and `end` — `defer` cannot
-    /// `await`, and a leaked assertion gets the host app terminated.
-    func sendEnqueuedEvents() async {
-        guard tryAcquireSend() else { return }
-        defer { releaseSend() }
+    /// transaction looks unattributed until the next scan. The drain loop is extracted so
+    /// no early return can sit between `begin` and `end` — `defer` cannot `await`, and a
+    /// leaked assertion gets the host app terminated.
+    private func sendPass() async {
+        guard eventQueue.pendingCount > 0 else { return }
 
         let bgTask = await BackgroundTaskAssertion.begin(name: "SpendOwl.PurchaseEvents")
         await drainEventQueue()
@@ -333,7 +336,7 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
     }
 
     /// Drains the queue until it is empty or a send fails, re-checking after each success
-    /// so events enqueued mid-send go out in the same pass. Caller must hold the send slot.
+    /// so events enqueued mid-send go out in the same pass. Only call this from ``sendPass()``.
     private func drainEventQueue() async {
         // Loop to drain events enqueued while a send was in-flight.
         while true {
@@ -357,22 +360,6 @@ final class PurchaseTracker: NSObject, SKPaymentTransactionObserver, @unchecked 
                 return
             }
         }
-    }
-
-    /// Atomically claims the send slot. Returns `false` if a send is already in flight.
-    private func tryAcquireSend() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !_isSending else { return false }
-        _isSending = true
-        return true
-    }
-
-    /// Releases the send slot. Pairs with a successful ``tryAcquireSend()``.
-    private func releaseSend() {
-        lock.lock()
-        defer { lock.unlock() }
-        _isSending = false
     }
 
     // MARK: - Helpers

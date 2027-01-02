@@ -153,6 +153,23 @@ final class HistoryRescanTests: XCTestCase {
         XCTAssertEqual(tracker.pendingCountForTesting, 1, "a stopped tracker must ignore lifecycle events")
     }
 
+    /// A send already in flight when the app is backgrounded may still fail. Asking to send
+    /// meanwhile must wait for it and try again, not return because one is running.
+    func testSendRequestedDuringAFailingSendIsRetried() async {
+        FailingFirstProtocol.reset()
+        let tracker = makeTracker(protocolClass: FailingFirstProtocol.self)
+        XCTAssertTrue(tracker.enqueueForTesting(transactionId: "tx-1"))
+
+        let inFlight = Task { await tracker.flushForTesting() }
+        let started = await eventually { FailingFirstProtocol.requests.value == 1 }
+        XCTAssertTrue(started, "precondition: the first send is in flight")
+        await tracker.flushForTesting()
+
+        XCTAssertEqual(tracker.pendingCountForTesting, 0, "the event must have been sent on return")
+        XCTAssertEqual(FailingFirstProtocol.requests.value, 2)
+        await inFlight.value
+    }
+
     /// A history longer than the persisted cap would otherwise be partly re-sent by every
     /// rescan, each one evicting the ids the next would then send again.
     func testIdEvictedFromTheSentListIsNotResentInTheSameSession() {
@@ -165,7 +182,10 @@ final class HistoryRescanTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeTracker(lifecycle: AppLifecycleObserver = AppLifecycleObserver()) -> PurchaseTracker {
+    private func makeTracker(
+        lifecycle: AppLifecycleObserver = AppLifecycleObserver(),
+        protocolClass: AnyClass = AcceptingEventsProtocol.self
+    ) -> PurchaseTracker {
         let configuration = SpendOwlConfiguration(
             apiKey: "test",
             // swiftlint:disable:next force_unwrapping
@@ -174,7 +194,7 @@ final class HistoryRescanTests: XCTestCase {
             maxRetries: 1
         )
         let session = URLSessionConfiguration.ephemeral
-        session.protocolClasses = [AcceptingEventsProtocol.self]
+        session.protocolClasses = [protocolClass]
         let client = APIClient(configuration: configuration, sessionConfiguration: session)
         return PurchaseTracker(apiClient: client, lifecycle: lifecycle)
     }
@@ -240,10 +260,16 @@ private final class Counter: @unchecked Sendable {
         defer { lock.unlock() }
         count += 1
     }
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        count = 0
+    }
 }
 
 /// Accepts every events request without a server.
-private final class AcceptingEventsProtocol: URLProtocol {
+private class AcceptingEventsProtocol: URLProtocol {
     static let host = "events.invalid"
 
     override static func canInit(with _: URLRequest) -> Bool {
@@ -264,4 +290,21 @@ private final class AcceptingEventsProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+/// Fails the first request after a delay that leaves time to ask for another send, then
+/// accepts the rest.
+private final class FailingFirstProtocol: AcceptingEventsProtocol {
+    static let requests = Counter()
+
+    static func reset() {
+        requests.reset()
+    }
+
+    override func startLoading() {
+        Self.requests.increment()
+        guard Self.requests.value == 1 else { return super.startLoading() }
+        Thread.sleep(forTimeInterval: 0.3)
+        client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+    }
 }
