@@ -5,6 +5,26 @@ All notable changes to the SpendOwl iOS SDK are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2027-01-02
+
+Purchases are reported in the session they are made in, not only after the next launch. The
+public API is unchanged, and no code changes are needed to upgrade.
+
+### Fixed
+
+- A purchase made with `Product.purchase()` is now reported without waiting for the app to be
+  relaunched. StoreKit does not announce these purchases to the SDK, which finds them in the
+  transaction history, and it used to read that history only at launch. It now reads it again
+  whenever the app becomes active or enters the background.
+  ([#21](https://github.com/SpendOwl/spendowl-ios/pull/21))
+- Purchase events that could not be sent are retried at the same moments, instead of waiting
+  for the next launch or the next purchase. This includes events whose send fails while the
+  app is entering the background.
+  ([#21](https://github.com/SpendOwl/spendowl-ios/pull/21))
+
+Finished consumables still need `SKIncludeConsumableInAppPurchaseHistory` on iOS 18 and later,
+as described in the README.
+
 ## [1.5.0] - 2026-12-26
 
 `attribution()` is safe to call right after `configure()`, and its errors now tell temporary
@@ -201,6 +221,7 @@ Reliability fixes for the purchase reporting path. No public API changes.
 
 Initial release: Apple Ads attribution and StoreKit 2 purchase tracking.
 
+[1.5.1]: https://github.com/SpendOwl/spendowl-ios/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/SpendOwl/spendowl-ios/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/SpendOwl/spendowl-ios/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/SpendOwl/spendowl-ios/compare/v1.4.0...v1.4.1
